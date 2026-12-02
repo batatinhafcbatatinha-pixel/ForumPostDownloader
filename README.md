@@ -1,4 +1,6 @@
 ![<alt-text>](UI.png)
+
+**English** | [Português (Brasil)](docs/README.pt-BR.md)
 # How to Use
 
 1. Install the Tampermonkey extension in your browser.
