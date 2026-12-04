@@ -1724,6 +1724,12 @@ const h = {
                 try { if (hdrs && Object.prototype.hasOwnProperty.call(hdrs, '__xfpd_withCredentials')) delete hdrs.__xfpd_withCredentials; } catch (e) { }
                 try { if (hdrs && Object.prototype.hasOwnProperty.call(hdrs, '__xfpd_timeout')) delete hdrs.__xfpd_timeout; } catch (e) { }
 
+                // Only subscribe to readystate/progress when a caller asks for them: Tampermonkey relays
+                // every event of a registered handler through its port (memory report: 847 queued "xhr"
+                // port messages, ~7 MB, during a watched run), and page/API fetches never need progress.
+                const wantsStateEvents = !!(callbacks && (callbacks.onStateChange || callbacks.onResponseHeadersReceieved));
+                const wantsProgress = !!(callbacks && callbacks.onProgress);
+
                 request = http({
                     url,
                     method,
@@ -1736,7 +1742,7 @@ const h = {
                         callbacks && callbacks.onTimeout && callbacks.onTimeout();
                         resolve({ source: '', request, status: 0, dom: null, responseHeaders, finalUrl: '', timedOut: true });
                     },
-                    onreadystatechange: response => {
+                    ...(wantsStateEvents ? { onreadystatechange: response => {
                         if (response.readyState === 2) {
                             responseHeaders = response.responseHeaders;
                             const finalUrl = response.finalUrl || response.responseURL || '';
@@ -1752,11 +1758,12 @@ const h = {
                         }
 
                         callbacks && callbacks.onStateChange && callbacks.onStateChange({ request, response });
-                    },
-                    onprogress: response => {
-                        callbacks && callbacks.onProgress && callbacks.onProgress({ request, response });
-                    },
+                    } } : {}),
+                    ...(wantsProgress ? { onprogress: response => {
+                        callbacks.onProgress({ request, response });
+                    } } : {}),
                     onload: response => {
+                        if (responseHeaders === null) responseHeaders = response.responseHeaders || '';
                         const { responseText, status } = response;
                         const dom = response?.response;
                         const finalUrl = response.finalUrl || response.responseURL || '';
@@ -3544,22 +3551,10 @@ const resolvers = [
         async (url, http, spoilers, postId) => {
             url = url.replace(/\?.*/, '');
 
-            let reFetch = false;
-
-            let { source, dom } = await http.get(url, {
-                onStateChange: response => {
-                    // If it's a redirect, we'll have to fetch the new url.
-                    if (response.readyState === 2 && response.finalUrl !== url) {
-                        url = response.finalUrl;
-                        reFetch = true;
-                    }
-                },
-            });
-
-            if (reFetch) {
-                const { source: src, dom: d } = await http.get(url);
-                source = src;
-                dom = d;
+            // The request follows redirects itself; keep the final URL for the password POST below.
+            let { source, dom, finalUrl } = await http.get(url);
+            if (finalUrl && /^https?:\/\//i.test(finalUrl) && finalUrl !== url) {
+                url = finalUrl;
             }
 
             if (h.contains('Please enter your password to continue', source)) {
@@ -9208,10 +9203,14 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                             return handle;
                         };
                         const imagebamHeaders = isImagebamCdnUrl(url) ? { Referer: imagebamRefererForCdn(url) } : null;
+                        let directLastUiAt = 0;
                         const dlOpts = {
                             url: directUrl,
                             name: saveAsName,
                             onprogress: e => {
+                                const nowUi = Date.now();
+                                if (nowUi - directLastUiAt < 250) return;
+                                directLastUiAt = nowUi;
                                 const loadedMB = Number((e.loaded || 0) / 1024 / 1024).toFixed(2);
                                 const totalBytes = (e.total && e.total > 0) ? e.total : (sizeBytes || 0);
                                 const totalMB = totalBytes ? Number(totalBytes / 1024 / 1024).toFixed(2) : '??';
@@ -9412,6 +9411,7 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                 }
                 let abortReason = '';
                 let bunkrMaintenanceHandled = false;
+                let lastProgressUiAt = 0;
 
                 const filesterRef = isFilester ? String(filesterRefByUrl.get(String(url)) || (resource && resource.original) || 'https://filester.me/') : '';
                 const reqHeaders = isTurboCdn ? { Referer: 'https://turbo.cr/' } : (isFilester ? { Referer: filesterRef } : { Referer: reflink });
@@ -9446,10 +9446,6 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                         }
                     },
                     onprogress: response => {
-                        h.ui.setElProps(statusLabel, {
-                            color: '#469cf3',
-                        });
-
                         // Pixeldrain/GoFile: if size only becomes known mid-download and it's > ~1.6GB, switch to direct download.
                         if (!switchedToDirect && (isGoFile || isPixeldrain || isFilester) && response && response.total && response.total > BLOB_MAX_BYTES) {
                             log.post.info(postId, `::Large file (${response.total} bytes > ~1.6GB) detected -> switch to DIRECT::: ${url}`, postNumber);
@@ -9467,6 +9463,17 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                             return;
                         }
 
+                        const p = requestProgress.find(r => r.url === progressKey);
+                        if (p) p.new = response.loaded;
+
+                        // Progress events arrive many times per second; repaint the status at most ~4x/s.
+                        const nowUi = Date.now();
+                        if (nowUi - lastProgressUiAt < 250) return;
+                        lastProgressUiAt = nowUi;
+
+                        h.ui.setElProps(statusLabel, {
+                            color: '#469cf3',
+                        });
                         const downloadedSizeInMB = Number(response.loaded / 1024 / 1024).toFixed(2);
                         const totalSizeInMB = Number(response.total / 1024 / 1024).toFixed(2);
                         if (response.total === -1 || response.totalSize === -1) {
@@ -9482,8 +9489,6 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                                 width: `${(response.loaded / response.total) * 100}%`,
                             });
                         }
-                        const p = requestProgress.find(r => r.url === progressKey);
-                        if (p) p.new = response.loaded;
                     },
                     onload: async response => {
                         if (!claimFinalStart()) {
