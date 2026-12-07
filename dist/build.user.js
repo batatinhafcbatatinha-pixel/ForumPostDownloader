@@ -7224,8 +7224,15 @@ async function xfpdInitWatchedServerOnce(serverUrl, forceCheck = false) {
     return xfpdWatchedServerState.enabled;
 }
 
+// The name a resource is saved under (often not the URL's file name, e.g. Bunkr's
+// original names), so the media sync server can tell when that file is deleted.
+function xfpdRememberSavedName(resource, name) {
+    if (!resource || typeof resource !== 'object' || !name) return;
+    (resource.xfpdSavedNames ||= []).push(String(name));
+}
+
 function xfpdServerNamesForResource(resource) {
-    const names = new Set();
+    const names = new Set(resource?.xfpdSavedNames || []);
     for (const value of [resource?.original, resource?.url]) {
         try {
             const parsed = new URL(String(value || ''), window.location.href);
@@ -8910,6 +8917,7 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
                         fn = sanitizeWinPath(fn);
                         fn = ensureUniquePath(fn);
                         basename = h.basename(fn);
+                        xfpdRememberSavedName(resource, basename);
                         const saveAsFF = clampRelPath(`${title} #${postNumber} - ${ensureUniqueFlatName(fn.replace(/\//g, ' - '))}`);
                         const saveAsPath = clampRelPath(`${title}/${fn}`);
                         // Try folder path on all browsers first; use flat fallback only if needed.
@@ -10005,6 +10013,7 @@ const downloadPost = async (parsedPost, parsedHosts, enabledHostsCB, resolvers, 
 
                         fn = ensureUniquePath(fn);
                         basename = h.basename(fn);
+                        xfpdRememberSavedName(resource, basename);
 
                         if (!isFF) {
                             if (!postSettings.flatten && folder && folder.trim() !== '') {
