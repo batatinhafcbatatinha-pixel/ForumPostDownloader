@@ -9,10 +9,11 @@ import time
 from functools import partial
 import json
 import re
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 
 # Keep request-level diagnostics visible immediately in a redirected CMD.
@@ -39,17 +40,30 @@ class FileIndex:
     # was what pushed the process from ~180 MB to ~370 MB.
     SAVE_INTERVAL_SECONDS = 30
 
+    # Version written by _save(). Version 1 kept every name and id ever
+    # seen and never dropped any, so files deleted from disk still counted
+    # as downloaded.
+    INDEX_VERSION = 2
+
     def __init__(self, root: Path, index_path: Path):
         self.root = root.resolve()
         self.index_path = index_path.resolve()
         self._index_path_key = os.path.normcase(str(self.index_path))
         self.lock = threading.Lock()
-        self.threads: dict[str, dict[str, set[str] | dict[str, float]]] = {}
+        # Per thread:
+        #   ids      identity -> (names of its files, registered_at): an id
+        #            counts as downloaded while one of its files is on disk.
+        #   disk     name key -> number of folders holding a file with it.
+        #   recent   name key -> registered_at, for files registered after
+        #            the last scan (not seen on disk yet).
+        #   scanned_at  wall time the last scan started (0 = never).
+        self.threads: dict[str, dict] = {}
         self._dirty = False
 
-        # directory -> (mtime_ns, subdirectories) from the last scan, so a
-        # rescan only lists folders whose contents actually changed.
-        self._dir_cache: dict[Path, tuple[int, list[Path]]] = {}
+        # thread key -> directory -> (mtime_ns, subdirectories, name keys of
+        # its files) from the last scan, so a rescan only lists folders whose
+        # contents actually changed, and a changed folder replaces its keys.
+        self._dir_cache: dict[str, dict[Path, tuple[int, list[Path], frozenset[str]]]] = {}
 
         # In-flight reservations: keys that a /check call has just
         # handed out as "new" but that haven't been confirmed by
@@ -79,12 +93,18 @@ class FileIndex:
             value = f"_{value}"
         return value[:180].rstrip(". ") or "_unknown-thread"
 
-    def _state(self, thread_name: str) -> dict[str, set[str] | dict[str, float]]:
+    def _state(self, thread_name: str) -> dict:
         key = self.thread_key(thread_name)
-        state = self.threads.setdefault(
-            key,
-            {"names": set(), "ids": set(), "pending_names": {}, "pending_ids": {}},
-        )
+        state = self.threads.get(key)
+        if state is None:
+            state = self.threads[key] = {
+                "ids": {},
+                "disk": {},
+                "recent": {},
+                "scanned_at": 0.0,
+                "pending_names": {},
+                "pending_ids": {},
+            }
         return state
 
     def _thread_path(self, thread_name: str) -> Path:
@@ -151,6 +171,21 @@ class FileIndex:
 
         return {key for key in keys if key}
 
+    @classmethod
+    def identity_names(cls, identity: str) -> set[str]:
+        """File names the URLs of an id point at ("https://h/x/a.mp4" -> "a.mp4")."""
+        names = set()
+        for part in identity.split("|"):
+            try:
+                path = urlparse(part).path
+            except ValueError:
+                continue
+            name = cls.normalize(unquote(path.rstrip("/").rsplit("/", 1)[-1]))
+            # Short slugs ("1", "a") would match unrelated files.
+            if len(name) >= 5:
+                names.add(name)
+        return names
+
     @staticmethod
     def normalize_identity(value: str) -> str:
         """Strip volatile query-string parts (signed tokens, exp, etc.)
@@ -201,7 +236,7 @@ class FileIndex:
 
         return "|".join(normalized_parts)
 
-    def _purge_pending(self, state: dict[str, set[str] | dict[str, float]]) -> None:
+    def _purge_pending(self, state: dict) -> None:
         """Drop reservations that were never confirmed by /register.
 
         Must be called with self.lock held.
@@ -222,30 +257,48 @@ class FileIndex:
                 self.index_path.read_text(encoding="utf-8")
             )
 
+            version = data.get("version", 1)
             threads_data = data.get("threads", {})
             del data
 
             self.threads = {}
-            # popitem() frees each thread's parsed lists as soon as they are
-            # copied into sets, instead of holding the whole parsed file.
+            legacy_ids = 0
+            # popitem() frees each thread's parsed data as soon as it is
+            # copied, instead of holding the whole parsed file.
             while threads_data:
                 thread_name, thread_data = threads_data.popitem()
                 if not isinstance(thread_data, dict):
                     continue
-                state = self._state(thread_name)
-                names = state["names"]
+                ids = self._state(thread_name)["ids"]
+                raw_ids = thread_data.get("ids", {})
 
-                # _save() writes name_keys() output, so stored names are
-                # normally keys already; only expand values that are not.
-                for value in thread_data.get("names", []):
-                    if not value:
-                        continue
-                    if value == self.normalize(value):
-                        names.add(value)
-                    else:
-                        names.update(self.name_keys(value))
+                if version >= 2 and isinstance(raw_ids, dict):
+                    for identity, entry in raw_ids.items():
+                        try:
+                            registered_at, names = entry
+                            ids[identity] = (tuple(names), float(registered_at))
+                        except (TypeError, ValueError):
+                            continue
+                else:
+                    # Version 1 kept no link between an id and its files:
+                    # use the file name in its URLs. The first scan of the
+                    # thread drops ids whose file is not on disk.
+                    for value in raw_ids:
+                        if not value:
+                            continue
+                        identity = self.normalize_identity(str(value))
+                        ids[identity] = ((), 0.0)
+                        legacy_ids += 1
 
-                state["ids"].update(str(value) for value in thread_data.get("ids", []) if value)
+            if legacy_ids:
+                backup = self.index_path.with_name(self.index_path.name + ".v1.bak")
+                if not backup.exists():
+                    shutil.copy2(self.index_path, backup)
+                    print(f"[XFPD] Backup do índice antigo: {backup}")
+                print(
+                    f"[XFPD] Índice antigo convertido: {legacy_ids} IDs; "
+                    f"os sem arquivo no disco saem no primeiro scan de cada thread"
+                )
 
             print(
                 f"[XFPD] Índice carregado com sucesso: "
@@ -271,25 +324,31 @@ class FileIndex:
 
         temp_path = self.index_path.with_suffix(".tmp")
 
-        # Streamed one thread at a time, so only a single thread's lists
-        # exist as extra copies instead of the whole index plus its JSON.
+        # Only ids are stored: names come from the disk on the first scan.
+        # Streamed one thread at a time, so only a single thread's data
+        # exists as an extra copy instead of the whole index plus its JSON.
         with temp_path.open("w", encoding="utf-8") as f:
-            f.write('{"threads": {')
+            f.write(f'{{"version": {self.INDEX_VERSION}, "threads": {{')
 
-            for position, (key, state) in enumerate(self.threads.items()):
+            position = 0
+            for key, state in self.threads.items():
+                if not state["ids"]:
+                    continue
                 if position:
                     f.write(", ")
+                position += 1
 
                 f.write(json.dumps(key, ensure_ascii=False))
-                f.write(": ")
+                f.write(': {"ids": ')
                 json.dump(
                     {
-                        "names": sorted(state["names"]),
-                        "ids": sorted(state["ids"]),
+                        identity: [registered_at, list(names)]
+                        for identity, (names, registered_at) in state["ids"].items()
                     },
                     f,
                     ensure_ascii=False
                 )
+                f.write("}")
 
             f.write("}}")
 
@@ -314,54 +373,97 @@ class FileIndex:
 
             thread_path = self._thread_path(thread_name)
             state = self._state(thread_name)
-            names = state["names"]
+            scan_started = time.time()
             print(f"[XFPD] Verificando arquivos em: {thread_path}")
 
-            if not thread_path.exists():
-                print(
-                    f"[XFPD] AVISO: pasta não existe: {thread_path}"
+            if thread_path.is_dir():
+                found, changed_dirs, skipped_dirs = self._scan_changed(
+                    thread_key, thread_path, state["disk"]
                 )
-                return
+            else:
+                # Folder deleted (or never created): nothing of it is on disk.
+                print(f"[XFPD] AVISO: pasta não existe: {thread_path}")
+                self._dir_cache.pop(thread_key, None)
+                state["disk"].clear()
+                found = skipped_dirs = 0
+                changed_dirs = 1
 
-            if not thread_path.is_dir():
-                print(
-                    f"[XFPD] AVISO: caminho não é uma pasta: {thread_path}"
-                )
-                return
+            first_scan = not state["scanned_at"]
+            state["scanned_at"] = scan_started
+            # Files registered before this scan are now either on disk or gone.
+            state["recent"].clear()
 
-            found, new_files, skipped_dirs = self._scan_changed(thread_path, names)
+            removed = 0
+            if changed_dirs or first_scan:
+                removed = self._prune_ids(state)
 
             print(
                 f"[XFPD] Scan concluído: "
                 f"{found} arquivos listados, "
-                f"{new_files} novos no índice, "
-                f"{skipped_dirs} pastas sem mudança puladas"
+                f"{changed_dirs} pastas relidas, "
+                f"{skipped_dirs} pastas sem mudança puladas, "
+                f"{removed} IDs sem arquivo removidos"
             )
 
-    def _scan_changed(self, top: Path, names: set[str]) -> tuple[int, int, int]:
-        """Index files under top, listing only folders changed since the last scan.
+    def _prune_ids(self, state: dict) -> int:
+        """Drop ids none of whose files is on disk. Must hold self.lock."""
+        disk = state["disk"]
+        ids = state["ids"]
+        dead = [
+            identity
+            for identity, (names, _registered_at) in ids.items()
+            if not any(
+                key in disk
+                for name in (*names, *self.identity_names(identity))
+                for key in self.name_keys(name)
+            )
+        ]
+        for identity in dead:
+            del ids[identity]
+        if dead:
+            self._dirty = True
+        return len(dead)
+
+    def _scan_changed(self, thread_key: str, top: Path, disk: dict[str, int]) -> tuple[int, int, int]:
+        """Update disk name counts, listing only folders changed since the last scan.
 
         A folder's mtime changes whenever an entry is added, removed or
         renamed directly inside it (NTFS and the usual POSIX filesystems),
-        so an unchanged mtime means its files are already in the index and
-        only its subfolders still need a look. Must be called with
-        self.lock held.
+        so an unchanged mtime means its files are as they were and only its
+        subfolders still need a look. A changed folder's keys replace its
+        old ones, and folders no longer reached are dropped, so deleted
+        files leave the index. Must be called with self.lock held.
         """
+        cache = self._dir_cache.setdefault(thread_key, {})
+        if not cache:
+            # Nothing cached yet (first scan): rebuild from scratch.
+            disk.clear()
+
         found = 0
-        new_files = 0
+        changed_dirs = 0
         skipped_dirs = 0
+        visited: set[Path] = set()
         stack = [top]
+
+        def drop_keys(keys: frozenset[str]) -> None:
+            for key in keys:
+                count = disk.get(key, 0) - 1
+                if count > 0:
+                    disk[key] = count
+                else:
+                    disk.pop(key, None)
 
         while stack:
             current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            cached = cache.get(current)
 
             try:
                 mtime = current.stat().st_mtime_ns
             except OSError:
-                self._dir_cache.pop(current, None)
                 continue
-
-            cached = self._dir_cache.get(current)
 
             if cached and cached[0] == mtime:
                 skipped_dirs += 1
@@ -369,6 +471,7 @@ class FileIndex:
                 continue
 
             subdirs: list[Path] = []
+            keys: set[str] = set()
 
             try:
                 with os.scandir(current) as entries:
@@ -388,24 +491,32 @@ class FileIndex:
                         if found % 25000 == 0:
                             print(
                                 f"[XFPD] Scan em andamento: "
-                                f"{found} arquivos verificados, "
-                                f"{new_files} novos"
+                                f"{found} arquivos verificados"
                             )
 
-                        file_keys = self.name_keys(entry.name)
-
-                        if file_keys and not file_keys.issubset(names):
-                            names.update(file_keys)
-                            new_files += 1
+                        keys.update(self.name_keys(entry.name))
             except OSError:
+                visited.discard(current)
                 continue
+
+            changed_dirs += 1
+            new_keys = frozenset(keys)
+            if cached:
+                drop_keys(cached[2])
+            for key in new_keys:
+                disk[key] = disk.get(key, 0) + 1
 
             # mtime was read before listing: anything added during the scan
             # bumps it again and is picked up on the next refresh.
-            self._dir_cache[current] = (mtime, subdirs)
+            cache[current] = (mtime, subdirs, new_keys)
             stack.extend(subdirs)
 
-        return found, new_files, skipped_dirs
+        # Folders deleted (or moved out) since the last scan.
+        for gone in [path for path in cache if path not in visited]:
+            drop_keys(cache.pop(gone)[2])
+            changed_dirs += 1
+
+        return found, changed_dirs, skipped_dirs
 
     def check(self, thread_name: str, items: list[dict]) -> list[dict]:
         print(
@@ -417,10 +528,14 @@ class FileIndex:
         # between "is it new?" and "claim it" below.
         self.refresh(thread_name)
         state = self._state(thread_name)
-        names_index = state["names"]
+        disk_names = state["disk"]
+        recent_names = state["recent"]
         ids_index = state["ids"]
         pending_names = state["pending_names"]
         pending_ids = state["pending_ids"]
+
+        def name_known(key: str) -> bool:
+            return key in disk_names or key in recent_names or key in pending_names
 
         result = []
 
@@ -450,10 +565,7 @@ class FileIndex:
 
                 for raw_name in raw_names:
                     keys = sorted(self.name_keys(str(raw_name)))
-                    exists_by_name = any(
-                        key in names_index or key in pending_names
-                        for key in keys
-                    )
+                    exists_by_name = any(name_known(key) for key in keys)
 
                     print(
                         f"[XFPD] CHECK nome: {raw_name!r} -> "
@@ -461,9 +573,7 @@ class FileIndex:
                         f"(chaves={keys!r})"
                     )
 
-                matching_names = (
-                    (names & names_index) | (names & pending_names.keys())
-                )
+                matching_names = {key for key in names if name_known(key)}
                 matching_id = bool(
                     identity
                     and (identity in ids_index or identity in pending_ids)
@@ -538,12 +648,14 @@ class FileIndex:
         added_names = 0
 
         state = self._state(thread_name)
-        names_index = state["names"]
+        recent_names = state["recent"]
         ids_index = state["ids"]
         pending_names = state["pending_names"]
         pending_ids = state["pending_ids"]
 
         with self.lock:
+            now = time.time()
+
             for item in items:
                 raw_identity = str(item.get("id", ""))
                 identity = self.normalize_identity(raw_identity)
@@ -564,7 +676,12 @@ class FileIndex:
                             f"[XFPD] Registrando ID: {raw_identity}"
                         )
 
-                    ids_index.add(identity)
+                    # Names include the saved file name when the client sends
+                    # it: that is what the next scans look for on disk.
+                    file_names = sorted({
+                        self.normalize(str(name)) for name in raw_names if name
+                    } - self.identity_names(identity) - {""})
+                    ids_index[identity] = (tuple(file_names), now)
                     # Confirmed -- no longer just a reservation.
                     pending_ids.pop(identity, None)
 
@@ -577,13 +694,13 @@ class FileIndex:
                     )
 
                     for key in keys:
-                        if key not in names_index:
+                        if key not in recent_names and key not in state["disk"]:
                             added_names += 1
                             print(
                                 f"[XFPD] Registrando nome: {key}"
                             )
 
-                        names_index.add(key)
+                        recent_names[key] = now
                         pending_names.pop(key, None)
 
             # Written by the saver thread (see SAVE_INTERVAL_SECONDS).
