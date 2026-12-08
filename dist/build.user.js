@@ -1375,36 +1375,92 @@ async function xfpdSimpcityThreadWarmup(url, options = {}) {
     }
 }
 
+// Is the forum answering again? Probes from this page, so it carries the cookies the
+// DDoS-Guard challenge sets once it is passed in any tab.
+async function xfpdSimpcityThreadReachable(threadUrl) {
+    try {
+        const res = await fetch(String(threadUrl || ''), { credentials: 'include', cache: 'no-store', redirect: 'follow' });
+        if (!res.ok) return false;
+        const head = (await res.text()).slice(0, 4000);
+        return !/ddos-guard|js-challenge|just a moment|checking your browser|too many requests|rate limit/i.test(head);
+    } catch (e) {
+        return false;
+    }
+}
+
+const SIMPCITY_CHALLENGE_POLL_MS = 5000;
+
+// Pauses the watched queue until the DDoS-Guard challenge is passed. Not window.confirm:
+// that modal blocks the whole page (Firefox sometimes shows only its dimmed backdrop, so the
+// run looked dead), and it never noticed on its own that the challenge was already passed.
 async function xfpdHandleSimpcityManualChallenge(threadUrl) {
     if (xfpdSimpcityManualChallengeInProgress) {
         return true;
     }
 
     xfpdSimpcityManualChallengeInProgress = true;
+    xfpdPauseDownloads = true;
 
     try {
-        xfpdPauseDownloads = true;
+        GM_openInTab(String(threadUrl || ''), { active: true, insert: true, setParent: true });
+    } catch (e) {
+        try { window.open(String(threadUrl || ''), '_blank'); } catch (e2) { }
+    }
 
-        try {
-            GM_openInTab(String(threadUrl || ''), { active: true, insert: true, setParent: true });
-        } catch (e) {
-            try { window.open(String(threadUrl || ''), '_blank'); } catch (e2) { }
-        }
+    const banner = document.createElement('div');
+    banner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+        'background:#2b2b2b;color:#eee;border:1px solid #b23b3b;border-radius:6px;padding:10px 14px;' +
+        'font:13px/1.4 sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:560px;text-align:center;';
+    const text = document.createElement('div');
+    text.textContent = 'SimpCity bloqueou as requisições (DDoS-Guard). Passe o desafio na aba que abriu; ' +
+        'os downloads continuam sozinhos assim que o site responder.';
+    const status = document.createElement('div');
+    status.style.cssText = 'margin-top:4px;color:#aaa;font-size:12px;';
+    status.textContent = 'Verificando a cada 5 s...';
+    const buttons = document.createElement('div');
+    buttons.style.cssText = 'margin-top:8px;display:flex;gap:8px;justify-content:center;';
+    const makeButton = (label, color) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = `background:${color};color:#fff;border:0;border-radius:4px;padding:4px 10px;cursor:pointer;`;
+        buttons.appendChild(b);
+        return b;
+    };
+    const btnContinue = makeButton('Continuar agora', '#2d9053');
+    const btnStop = makeButton('Encerrar fila', '#b23b3b');
+    banner.append(text, status, buttons);
+    (document.body || document.documentElement).appendChild(banner);
 
-        const proceed = window.confirm(
-            'Bloqueio 403 detectado em threads consecutivas.\n\n' +
-            'Uma aba da thread foi aberta para voce resolver o challenge manualmente (login/captcha).\n\n' +
-            'Depois de concluir, volte aqui e clique OK para continuar os downloads.\n' +
-            'Clique Cancelar para encerrar a fila de watched.'
-        );
+    try {
+        return await new Promise(resolve => {
+            let done = false;
+            let timer = null;
+            const finish = value => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve(value);
+            };
+            btnContinue.addEventListener('click', () => finish(true));
+            btnStop.addEventListener('click', () => finish(false));
 
-        if (proceed) {
-            try { xfpdMarkSimpcityThreadTrusted(threadUrl, 5 * 60 * 1000); } catch (e) { }
-            return true;
-        }
-
-        return false;
+            const poll = async () => {
+                if (done) return;
+                if (xfpdRestartDownload) return finish(false);
+                if (await xfpdSimpcityThreadReachable(threadUrl)) return finish(true);
+                status.textContent = `Ainda bloqueado (${new Date().toLocaleTimeString()}). Verificando a cada 5 s...`;
+                timer = setTimeout(poll, SIMPCITY_CHALLENGE_POLL_MS);
+            };
+            timer = setTimeout(poll, SIMPCITY_CHALLENGE_POLL_MS);
+        }).then(proceed => {
+            if (proceed) {
+                try { xfpdMarkSimpcityThreadTrusted(threadUrl, 5 * 60 * 1000); } catch (e) { }
+            }
+            return proceed;
+        });
     } finally {
+        banner.remove();
         xfpdPauseDownloads = false;
         xfpdSimpcityManualChallengeInProgress = false;
     }
@@ -12261,7 +12317,12 @@ let skipCurrentThread = false;
                     // before the next one starts, otherwise SimpCity rate-limits the session.
                     WorkerPool.init(1);
 
-                    for (const url of urlsToProcess) {
+                    // Threads skipped as blocked since the last one that loaded: retried once the
+                    // challenge is passed instead of being lost for this run.
+                    const blockedSinceLastOk = [];
+                    const retriedAfterChallenge = new Set();
+                    for (let queueIndex = 0; queueIndex < urlsToProcess.length; queueIndex++) {
+                        const url = urlsToProcess[queueIndex];
                         if (skipCurrentThread || xfpdRestartDownload) break;
                         log.write(null, `Processando thread: ${url} (Filtro: ${filterValue})`, 'INFO');
                         // The duplicate limit belongs to this thread only.
@@ -12275,6 +12336,7 @@ let skipCurrentThread = false;
                         }
                         if (result && result.blocked) {
                             consecutiveBlockedThreads++;
+                            blockedSinceLastOk.push(url);
                             log.write(null, `Thread bloqueada (${consecutiveBlockedThreads}x seguidas): ${url} (${result.reason || 'blocked'})`, 'WARN');
 
                             if (consecutiveBlockedThreads >= SIMPCITY_MANUAL_CHALLENGE_BLOCK_THRESHOLD) {
@@ -12284,9 +12346,16 @@ let skipCurrentThread = false;
                                     log.write(null, 'Fila de watched encerrada pelo usuario apos challenge.', 'WARN');
                                     break;
                                 }
+                                const retry = blockedSinceLastOk.splice(0).filter(u => !retriedAfterChallenge.has(u));
+                                retry.forEach(u => retriedAfterChallenge.add(u));
+                                if (retry.length) {
+                                    log.write(null, `Challenge resolvido; tentando de novo ${retry.length} thread(s) bloqueada(s).`, 'INFO');
+                                    urlsToProcess.splice(queueIndex + 1, 0, ...retry);
+                                }
                             }
                         } else {
                             consecutiveBlockedThreads = 0;
+                            blockedSinceLastOk.length = 0;
                         }
                     }
 
